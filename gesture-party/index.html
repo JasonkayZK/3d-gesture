@@ -1,0 +1,2088 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>手势派对 - Gesture Party</title>
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;700;900&display=swap" rel="stylesheet">
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            overflow: hidden;
+            background: #1a1a2e;
+            font-family: 'Nunito', sans-serif;
+        }
+
+        canvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 1;
+        }
+
+        #video {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            transform: scaleX(-1);
+            z-index: 0;
+            filter: brightness(0.3) saturate(0.5);
+            opacity: 0;
+            transition: opacity 0.5s;
+        }
+
+        #video.show {
+            opacity: 1;
+        }
+
+        /* Loading Screen */
+        #loading {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 100;
+            transition: opacity 0.6s;
+        }
+
+        #loading.hide {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .load-icon {
+            width: 100px;
+            height: 100px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.15);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 50px;
+            margin-bottom: 30px;
+            animation: loadPulse 1.5s ease-in-out infinite;
+            box-shadow: 0 0 40px rgba(255, 255, 255, 0.2);
+        }
+
+        @keyframes loadPulse {
+
+            0%,
+            100% {
+                transform: scale(1);
+            }
+
+            50% {
+                transform: scale(1.1);
+            }
+        }
+
+        .load-title {
+            color: #fff;
+            font-size: 28px;
+            font-weight: 900;
+            letter-spacing: 4px;
+            margin-bottom: 12px;
+        }
+
+        .load-sub {
+            color: rgba(255, 255, 255, 0.7);
+            font-size: 14px;
+            letter-spacing: 2px;
+        }
+
+        .load-bar-wrap {
+            width: 240px;
+            height: 4px;
+            background: rgba(255, 255, 255, 0.2);
+            border-radius: 2px;
+            overflow: hidden;
+            margin-top: 20px;
+        }
+
+        .load-bar {
+            height: 100%;
+            width: 30%;
+            border-radius: 2px;
+            background: linear-gradient(90deg, #FFE66D, #FF6B6B, #4ECDC4);
+            animation: loadSlide 1.2s ease-in-out infinite;
+        }
+
+        @keyframes loadSlide {
+            0% {
+                transform: translateX(-100%);
+            }
+
+            100% {
+                transform: translateX(400%);
+            }
+        }
+
+        #load-status {
+            color: rgba(255, 255, 255, 0.6);
+            font-size: 12px;
+            margin-top: 12px;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="loading">
+        <div class="load-icon">🖐️</div>
+        <div class="load-title">手势派对</div>
+        <div class="load-sub">GESTURE PARTY</div>
+        <div class="load-bar-wrap">
+            <div class="load-bar"></div>
+        </div>
+        <div id="load-status">正在初始化摄像头...</div>
+    </div>
+    <video id="video" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script>
+        // ======================== CONFIGURATION ========================
+        const C = {
+            colors: {
+                coral: '#FF6B6B', teal: '#4ECDC4', yellow: '#FFE66D',
+                mint: '#95E1D3', plum: '#DDA0DD', white: '#FFFFFF',
+                dark: '#2D3436', soft: '#636E72', bg1: '#667eea', bg2: '#764ba2'
+            },
+            hoverTime: 1800,        // ms to fill progress
+            pinchEnter: 0.065,      // pinch ON threshold (tighter)
+            pinchExit: 0.09,        // pinch OFF threshold (wider = hysteresis)
+            pinchDebounceMs: 80,    // prevent flicker: min ms between state changes
+            smoothing: 0.35,        // position smoothing factor (0=no smooth, 1=frozen)
+            burgerTimer: 90,
+            origamiTimer: 120
+        };
+
+        // ======================== STATE ========================
+        let S = {
+            screen: 'loading',   // loading | menu | burger | origami | result
+            prevScreen: 'menu',
+            hands: [],            // processed hand data
+            leftHand: null,
+            rightHand: null,
+            hover: { target: null, time: 0 },
+            transition: { active: false, alpha: 0, to: null },
+            showHandDebug: true,  // 手部位置显示开关
+            lastFrameTime: performance.now(),
+            deltaTime: 16.67,
+            // Menu
+            menuBubbles: [],
+            menuTime: 0,
+            // Burger
+            burger: {
+                round: 0,
+                recipes: [
+                    ['bun_bottom', 'patty', 'bun_top'],
+                    ['bun_bottom', 'lettuce', 'patty', 'cheese', 'bun_top'],
+                    ['bun_bottom', 'patty', 'cheese', 'lettuce', 'tomato', 'bun_top']
+                ],
+                placed: [],
+                grabbed: null,
+                grabHand: null,
+                score: 0,
+                timer: 0,
+                startTime: 0,
+                shakeTime: 0,
+                completeTime: 0,
+                done: false
+            },
+            // Origami
+            origami: {
+                shape: 0,         // 0=airplane, 1=boat
+                step: 0,
+                totalSteps: [5, 4],
+                score: 0,
+                timer: 0,
+                startTime: 0,
+                foldProgress: 0,
+                folding: false,
+                foldAnim: 0,
+                done: false
+            },
+            // Result
+            result: { score: 0, game: '', displayScore: 0, confetti: [], stars: 0 }
+        };
+
+        // ======================== CANVAS SETUP ========================
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const video = document.getElementById('video');
+        let W, H;
+
+        function resize() {
+            W = canvas.width = window.innerWidth;
+            H = canvas.height = window.innerHeight;
+        }
+        resize();
+        window.addEventListener('resize', resize);
+
+        // ======================== UTILITY ========================
+        function lerp(a, b, t) { return a + (b - a) * t; }
+        function dist(a, b) { return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2); }
+        function clamp(v, mn, mx) { return Math.max(mn, Math.min(mx, v)); }
+        function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+        function easeInOut(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+
+        function drawRoundRect(x, y, w, h, r) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.lineTo(x + w - r, y);
+            ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+            ctx.lineTo(x + w, y + h - r);
+            ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+            ctx.lineTo(x + r, y + h);
+            ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+            ctx.lineTo(x, y + r);
+            ctx.quadraticCurveTo(x, y, x + r, y);
+            ctx.closePath();
+        }
+
+        // ======================== MOUSE / TOUCH FALLBACK ========================
+        let mousePos = { x: W / 2, y: H / 2 };
+        let mouseDown = false;
+        S.useMouseFallback = false;
+
+        canvas.addEventListener('mousemove', e => {
+            mousePos.x = e.clientX;
+            mousePos.y = e.clientY;
+            updateMouseHand();
+        });
+        canvas.addEventListener('mousedown', e => {
+            mouseDown = true;
+            updateMouseHand();
+        });
+        canvas.addEventListener('mouseup', e => {
+            mouseDown = false;
+            updateMouseHand();
+        });
+        canvas.addEventListener('touchmove', e => {
+            e.preventDefault();
+            mousePos.x = e.touches[0].clientX;
+            mousePos.y = e.touches[0].clientY;
+            mouseDown = true;
+            updateMouseHand();
+        }, { passive: false });
+        canvas.addEventListener('touchstart', e => {
+            e.preventDefault();
+            mousePos.x = e.touches[0].clientX;
+            mousePos.y = e.touches[0].clientY;
+            mouseDown = true;
+            updateMouseHand();
+        }, { passive: false });
+        canvas.addEventListener('touchend', e => {
+            mouseDown = false;
+            updateMouseHand();
+        });
+
+        function updateMouseHand() {
+            if (!S.useMouseFallback) return;
+            const pos = { x: mousePos.x, y: mousePos.y };
+            S.hands = [{
+                palm: pos,
+                thumbTip: pos,
+                indexTip: pos,
+                midPinch: pos,
+                isPinching: mouseDown,
+                fingers: mouseDown ? 2 : 5,
+                isLeft: false,
+                landmarks: []
+            }];
+            S.rightHand = S.hands[0];
+            S.leftHand = null;
+        }
+
+        function enterMenu() {
+            document.getElementById('loading').classList.add('hide');
+            setTimeout(() => { S.screen = 'menu'; }, 600);
+        }
+
+        // ======================== MEDIAPIPE HAND TRACKING ========================
+        function initMediaPipe() {
+            document.getElementById('load-status').textContent = '正在加载手部追踪模型...';
+
+            let handsInstance;
+            try {
+                handsInstance = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+                handsInstance.setOptions({
+                    maxNumHands: 2, modelComplexity: 1,
+                    minDetectionConfidence: 0.7, minTrackingConfidence: 0.5
+                });
+                handsInstance.onResults(onHandResults);
+            } catch (e) {
+                console.warn('MediaPipe init failed, using mouse fallback', e);
+                S.useMouseFallback = true;
+                document.getElementById('load-status').textContent = '鼠标模式 - 点击=抓取';
+                setTimeout(enterMenu, 1000);
+                return;
+            }
+
+            document.getElementById('load-status').textContent = '正在连接摄像头...';
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                console.warn('getUserMedia not available, using mouse fallback');
+                S.useMouseFallback = true;
+                document.getElementById('load-status').textContent = '鼠标模式 - 点击=抓取';
+                setTimeout(enterMenu, 1000);
+                return;
+            }
+
+            navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+            }).then(stream => {
+                video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    video.play();
+                    document.getElementById('load-status').textContent = '准备就绪!';
+                    const process = async () => {
+                        try { await handsInstance.send({ image: video }); }
+                        catch (e) { console.warn('Hand tracking frame error:', e); }
+                        requestAnimationFrame(process);
+                    };
+                    process();
+                    setTimeout(enterMenu, 800);
+                };
+            }).catch(err => {
+                console.warn('Camera failed, using mouse fallback:', err);
+                S.useMouseFallback = true;
+                document.getElementById('load-status').textContent = '无摄像头 - 使用鼠标操作 (点击=抓取)';
+                document.getElementById('load-status').style.color = '#FFE66D';
+                setTimeout(enterMenu, 1500);
+            });
+        }
+
+        // ======================== HAND SMOOTHING STATE ========================
+        // Persistent per-hand smoothed state survives across frames
+        let smoothedHands = { Left: null, Right: null };
+
+        function createSmoothedHand() {
+            return {
+                palm: { x: 0, y: 0 },
+                thumbTip: { x: 0, y: 0 },
+                indexTip: { x: 0, y: 0 },
+                midPinch: { x: 0, y: 0 },
+                isPinching: false,
+                pinchRaw: 1.0,
+                lastPinchChangeTime: 0,
+                fingers: 0,
+                active: false
+            };
+        }
+
+        function smoothPoint(prev, next, factor) {
+            return {
+                x: prev.x + (next.x - prev.x) * (1 - factor),
+                y: prev.y + (next.y - prev.y) * (1 - factor)
+            };
+        }
+
+        function onHandResults(results) {
+            S.hands = [];
+            S.leftHand = null;
+            S.rightHand = null;
+
+            // Mark both as inactive, re-activate if detected
+            if (smoothedHands.Left) smoothedHands.Left.active = false;
+            if (smoothedHands.Right) smoothedHands.Right.active = false;
+
+            if (!results.multiHandLandmarks || !results.multiHandedness) return;
+
+            const now = performance.now();
+
+            for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                const lm = results.multiHandLandmarks[i];
+                const label = results.multiHandedness[i].label;
+                // 'Right' in MediaPipe = user's left hand (mirrored)
+                const handKey = label; // 'Left' or 'Right'
+
+                // Initialize smoothed state if first detection
+                if (!smoothedHands[handKey]) smoothedHands[handKey] = createSmoothedHand();
+                const sm = smoothedHands[handKey];
+                sm.active = true;
+
+                // ---- Raw position calculation ----
+                const palmPts = [lm[0], lm[5], lm[9], lm[13], lm[17]];
+                const rawPalm = {
+                    x: (1 - palmPts.reduce((s, p) => s + p.x, 0) / 5) * W,
+                    y: palmPts.reduce((s, p) => s + p.y, 0) / 5 * H
+                };
+                const rawThumb = { x: (1 - lm[4].x) * W, y: lm[4].y * H };
+                const rawIndex = { x: (1 - lm[8].x) * W, y: lm[8].y * H };
+                const rawMidPinch = {
+                    x: (rawThumb.x + rawIndex.x) / 2,
+                    y: (rawThumb.y + rawIndex.y) / 2
+                };
+
+                // ---- Smoothed positions (EMA) ----
+                const f = C.smoothing;
+                sm.palm = sm.palm.x === 0 ? rawPalm : smoothPoint(sm.palm, rawPalm, f);
+                sm.thumbTip = sm.thumbTip.x === 0 ? rawThumb : smoothPoint(sm.thumbTip, rawThumb, f);
+                sm.indexTip = sm.indexTip.x === 0 ? rawIndex : smoothPoint(sm.indexTip, rawIndex, f);
+                sm.midPinch = sm.midPinch.x === 0 ? rawMidPinch : smoothPoint(sm.midPinch, rawMidPinch, f);
+
+                // ---- Pinch detection with 3D distance + hysteresis ----
+                const pinchDist3D = Math.sqrt(
+                    (lm[4].x - lm[8].x) ** 2 +
+                    (lm[4].y - lm[8].y) ** 2 +
+                    ((lm[4].z || 0) - (lm[8].z || 0)) ** 2
+                );
+                sm.pinchRaw = pinchDist3D;
+
+                let newPinch = sm.isPinching;
+                if (sm.isPinching) {
+                    // Currently pinching: need wider distance to release (hysteresis)
+                    if (pinchDist3D > C.pinchExit) newPinch = false;
+                } else {
+                    // Not pinching: need closer distance to enter
+                    if (pinchDist3D < C.pinchEnter) newPinch = true;
+                }
+
+                // Debounce: prevent rapid state changes
+                if (newPinch !== sm.isPinching) {
+                    if (now - sm.lastPinchChangeTime > C.pinchDebounceMs) {
+                        sm.isPinching = newPinch;
+                        sm.lastPinchChangeTime = now;
+                    }
+                }
+
+                // ---- Improved finger counting ----
+                let fingers = 0;
+
+                // Thumb: compare tip(4) to IP(3) relative to MCP(2), consider hand direction
+                const thumbTipX = lm[4].x, thumbIPX = lm[3].x, thumbMCPX = lm[2].x;
+                const wristX = lm[0].x, middleMCPX = lm[9].x;
+                const handDir = middleMCPX - wristX; // positive if fingers point right
+                // Thumb is "out" if it extends away from the palm direction
+                if (handDir > 0) {
+                    // Fingers point right, thumb out means thumb.x < mcp.x
+                    if (thumbTipX < thumbMCPX - 0.02) fingers++;
+                } else {
+                    // Fingers point left, thumb out means thumb.x > mcp.x
+                    if (thumbTipX > thumbMCPX + 0.02) fingers++;
+                }
+
+                // Other 4 fingers: tip above PIP AND tip above MCP (double check)
+                const tips = [8, 12, 16, 20];
+                const pips = [6, 10, 14, 18];
+                const mcps = [5, 9, 13, 17];
+                for (let f = 0; f < 4; f++) {
+                    const tipY = lm[tips[f]].y;
+                    const pipY = lm[pips[f]].y;
+                    const mcpY = lm[mcps[f]].y;
+                    // Finger is up if tip is above both PIP and significantly above MCP
+                    if (tipY < pipY && tipY < mcpY) {
+                        fingers++;
+                    }
+                }
+
+                // Smooth finger count (use mode of recent values)
+                sm.fingers = fingers;
+
+                // ---- Build hand object ----
+                const hand = {
+                    palm: { ...sm.palm },
+                    thumbTip: { ...sm.thumbTip },
+                    indexTip: { ...sm.indexTip },
+                    midPinch: { ...sm.midPinch },
+                    isPinching: sm.isPinching,
+                    pinchDist: pinchDist3D,
+                    fingers: sm.fingers,
+                    isLeft: label === 'Right',  // mirrored
+                    landmarks: lm
+                };
+
+                S.hands.push(hand);
+                if (hand.isLeft) S.leftHand = hand;
+                else S.rightHand = hand;
+            }
+        }
+
+        // ======================== HAND CURSOR DRAWING ========================
+        function drawHandCursors() {
+            S.hands.forEach(hand => {
+                const pos = hand.isPinching ? hand.midPinch : hand.palm;
+                const r = hand.isPinching ? 22 : 30;
+                const color = hand.isLeft ? 'rgba(78,205,196,0.3)' : 'rgba(255,107,107,0.3)';
+                const border = hand.isLeft ? '#4ECDC4' : '#FF6B6B';
+
+                // Glow
+                const grad = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, r * 2);
+                grad.addColorStop(0, color);
+                grad.addColorStop(1, 'transparent');
+                ctx.fillStyle = grad;
+                ctx.beginPath();
+                ctx.arc(pos.x, pos.y, r * 2, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Circle
+                ctx.fillStyle = hand.isPinching ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.7)';
+                ctx.strokeStyle = border;
+                ctx.lineWidth = 3;
+                ctx.beginPath();
+                ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+
+                // Emoji
+                ctx.font = `${r}px sans-serif`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(hand.isPinching ? '🤏' : '✋', pos.x, pos.y);
+            });
+        }
+
+        // ======================== HAND SKELETON / DEBUG OVERLAY ========================
+        const HAND_CONNECTIONS = [
+            [0, 1], [1, 2], [2, 3], [3, 4],        // Thumb
+            [0, 5], [5, 6], [6, 7], [7, 8],        // Index
+            [0, 9], [9, 10], [10, 11], [11, 12],   // Middle
+            [0, 13], [13, 14], [14, 15], [15, 16], // Ring
+            [0, 17], [17, 18], [18, 19], [19, 20], // Pinky
+            [5, 9], [9, 13], [13, 17]            // Palm
+        ];
+
+        function drawHandDebug() {
+            if (!S.showHandDebug) return;
+
+            S.hands.forEach(hand => {
+                if (!hand.landmarks || hand.landmarks.length === 0) return;
+                const lm = hand.landmarks;
+                const color = hand.isLeft ? '#4ECDC4' : '#FF6B6B';
+                const colorFade = hand.isLeft ? 'rgba(78,205,196,' : 'rgba(255,107,107,';
+
+                // Draw skeleton lines
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 2.5;
+                ctx.lineCap = 'round';
+                ctx.globalAlpha = 0.8;
+                HAND_CONNECTIONS.forEach(([a, b]) => {
+                    const ax = (1 - lm[a].x) * W, ay = lm[a].y * H;
+                    const bx = (1 - lm[b].x) * W, by = lm[b].y * H;
+                    ctx.beginPath();
+                    ctx.moveTo(ax, ay);
+                    ctx.lineTo(bx, by);
+                    ctx.stroke();
+                });
+
+                // Draw joint points
+                lm.forEach((pt, idx) => {
+                    const px = (1 - pt.x) * W;
+                    const py = pt.y * H;
+                    const isTip = [4, 8, 12, 16, 20].includes(idx);
+                    const r = isTip ? 7 : 4;
+
+                    // Glow
+                    const grad = ctx.createRadialGradient(px, py, 0, px, py, r * 2.5);
+                    grad.addColorStop(0, colorFade + '0.6)');
+                    grad.addColorStop(1, 'transparent');
+                    ctx.fillStyle = grad;
+                    ctx.beginPath();
+                    ctx.arc(px, py, r * 2.5, 0, Math.PI * 2);
+                    ctx.fill();
+
+                    // Dot
+                    ctx.fillStyle = isTip ? '#FFFFFF' : color;
+                    ctx.beginPath();
+                    ctx.arc(px, py, r, 0, Math.PI * 2);
+                    ctx.fill();
+                });
+
+                // Pinch indicator line between thumb(4) and index(8)
+                const tx = (1 - lm[4].x) * W, ty = lm[4].y * H;
+                const ix = (1 - lm[8].x) * W, iy = lm[8].y * H;
+                ctx.strokeStyle = hand.isPinching ? '#4ECDC4' : '#FF6B6B';
+                ctx.lineWidth = hand.isPinching ? 4 : 2;
+                ctx.setLineDash(hand.isPinching ? [] : [6, 4]);
+                ctx.beginPath();
+                ctx.moveTo(tx, ty);
+                ctx.lineTo(ix, iy);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                // Pinch midpoint dot
+                const mx = (tx + ix) / 2, my = (ty + iy) / 2;
+                ctx.fillStyle = hand.isPinching ? '#4ECDC4' : '#FF6B6B';
+                ctx.beginPath();
+                ctx.arc(mx, my, hand.isPinching ? 8 : 5, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.globalAlpha = 1;
+
+                // Position label next to palm
+                const palm = hand.palm;
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                drawRoundRect(palm.x + 35, palm.y - 38, 150, 68, 8);
+                ctx.fill();
+
+                ctx.fillStyle = '#fff';
+                ctx.font = '700 11px Nunito';
+                ctx.textAlign = 'left';
+                ctx.textBaseline = 'top';
+                ctx.fillText(hand.isLeft ? '左手 LEFT' : '右手 RIGHT', palm.x + 42, palm.y - 32);
+                ctx.font = '400 10px Nunito';
+                ctx.fillStyle = '#ddd';
+                ctx.fillText(`坐标: ${Math.round(palm.x)}, ${Math.round(palm.y)}`, palm.x + 42, palm.y - 16);
+                ctx.fillText(`手指: ${hand.fingers}  捏合: ${hand.isPinching ? '✓ 是' : '✗ 否'}`, palm.x + 42, palm.y - 1);
+                const pd = hand.pinchDist !== undefined ? hand.pinchDist.toFixed(3) : '-';
+                ctx.fillStyle = hand.isPinching ? '#4ECDC4' : '#aaa';
+                ctx.fillText(`距离: ${pd} (阈:${C.pinchEnter})`, palm.x + 42, palm.y + 14);
+            });
+
+            // Debug info panel (top center)
+            if (S.hands.length === 0 && S.screen !== 'loading') {
+                ctx.fillStyle = 'rgba(231,76,60,0.85)';
+                drawRoundRect(W / 2 - 110, 6, 220, 30, 8);
+                ctx.fill();
+                ctx.fillStyle = '#fff';
+                ctx.font = '700 13px Nunito';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('未检测到手部 - 请伸出双手', W / 2, 21);
+            }
+        }
+
+        // ======================== SETTINGS TOGGLE BUTTON ========================
+        const settingsBtnSize = 36;
+
+        function drawSettingsButton() {
+            if (S.screen === 'loading') return;
+
+            // Position: top right corner, avoid overlap with game panels
+            const bx = W - 50;
+            const by = S.screen === 'menu' ? 20 : (S.screen === 'burger' || S.screen === 'origami' ? 170 : 20);
+
+            // Button background
+            ctx.fillStyle = S.showHandDebug ? 'rgba(78,205,196,0.9)' : 'rgba(100,100,100,0.5)';
+            ctx.beginPath();
+            ctx.arc(bx, by + settingsBtnSize / 2, settingsBtnSize / 2, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Icon: eye open/closed
+            ctx.font = '18px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(S.showHandDebug ? '👁️' : '🚫', bx, by + settingsBtnSize / 2);
+
+            // Tooltip on hover
+            const isHover = S.hover.target === 'toggle_hands';
+            if (isHover) {
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                drawRoundRect(bx - 130, by + settingsBtnSize + 4, 130, 28, 6);
+                ctx.fill();
+                ctx.fillStyle = '#fff';
+                ctx.font = '400 12px Nunito';
+                ctx.textAlign = 'center';
+                ctx.fillText(S.showHandDebug ? '点击隐藏手部' : '点击显示手部', bx - 65, by + settingsBtnSize + 19);
+            }
+
+            return { id: 'toggle_hands', x: bx - settingsBtnSize / 2, y: by, w: settingsBtnSize, h: settingsBtnSize };
+        }
+
+        // Click handler for settings toggle (works on both mouse and touch)
+        canvas.addEventListener('click', e => {
+            if (S.screen === 'loading') return;
+            const bx = W - 50;
+            const by = S.screen === 'menu' ? 20 : (S.screen === 'burger' || S.screen === 'origami' ? 170 : 20);
+            const dx = e.clientX - bx;
+            const dy = e.clientY - (by + settingsBtnSize / 2);
+            if (Math.sqrt(dx * dx + dy * dy) < settingsBtnSize / 2 + 5) {
+                S.showHandDebug = !S.showHandDebug;
+            }
+        });
+
+        // ======================== HOVER PROGRESS SYSTEM ========================
+        function checkHover(zones) {
+            // zones: [{id, x, y, w, h}]
+            let hovering = null;
+            for (const hand of S.hands) {
+                const pos = hand.isPinching ? hand.midPinch : hand.palm;
+                for (const z of zones) {
+                    if (pos.x > z.x && pos.x < z.x + z.w && pos.y > z.y && pos.y < z.y + z.h) {
+                        hovering = z.id;
+                        break;
+                    }
+                }
+                if (hovering) break;
+            }
+
+            if (hovering && S.hover.target === hovering) {
+                S.hover.time += S.deltaTime;
+            } else {
+                S.hover.target = hovering;
+                S.hover.time = hovering ? 0 : 0;
+            }
+
+            if (S.hover.time >= C.hoverTime && hovering) {
+                const selected = hovering;
+                S.hover.target = null;
+                S.hover.time = 0;
+                return selected;
+            }
+            return null;
+        }
+
+        function drawHoverProgress(x, y, w, h) {
+            if (!S.hover.target) return;
+            const progress = clamp(S.hover.time / C.hoverTime, 0, 1);
+            if (progress <= 0) return;
+
+            const cx = x + w / 2, cy = y + h / 2;
+            const radius = Math.max(w, h) / 2 + 12;
+
+            ctx.strokeStyle = C.colors.yellow;
+            ctx.lineWidth = 5;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+            ctx.stroke();
+
+            // Pulse effect
+            if (progress > 0.5) {
+                ctx.strokeStyle = `rgba(255,230,109,${0.3 * Math.sin(Date.now() / 100)})`;
+                ctx.lineWidth = 10;
+                ctx.beginPath();
+                ctx.arc(cx, cy, radius + 5, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+                ctx.stroke();
+            }
+        }
+
+        // ======================== SCREEN TRANSITION ========================
+        function startTransition(to) {
+            if (S.transition.active) return;
+            S.transition = { active: true, alpha: 0, to, phase: 'out' };
+        }
+
+        function updateTransition() {
+            if (!S.transition.active) return false;
+            const t = S.transition;
+            if (t.phase === 'out') {
+                t.alpha += 0.04;
+                if (t.alpha >= 1) {
+                    t.alpha = 1;
+                    t.phase = 'in';
+                    S.screen = t.to;
+                    S.hover = { target: null, time: 0 };
+                    if (t.to === 'burger') { initBurgerGame(); video.classList.add('show'); }
+                    else if (t.to === 'origami') { initOrigamiGame(); video.classList.add('show'); }
+                    else if (t.to === 'menu') { video.classList.remove('show'); initMenuBubbles(); }
+                    else if (t.to === 'result') { video.classList.remove('show'); }
+                }
+            } else {
+                t.alpha -= 0.04;
+                if (t.alpha <= 0) {
+                    t.alpha = 0;
+                    t.active = false;
+                }
+            }
+            // Draw overlay
+            ctx.fillStyle = `rgba(26,26,46,${t.alpha})`;
+            ctx.fillRect(0, 0, W, H);
+            return t.phase === 'out';
+        }
+
+        // ======================== MENU SCREEN ========================
+        function initMenuBubbles() {
+            S.menuBubbles = [];
+            const emojis = ['🍔', '🍕', '✂️', '📄', '⭐', '🎮', '🎯', '🌟', '🎪', '🎨', '🧩', '🎲'];
+            for (let i = 0; i < 20; i++) {
+                S.menuBubbles.push({
+                    x: Math.random() * W, y: Math.random() * H,
+                    r: 20 + Math.random() * 30,
+                    vx: (Math.random() - 0.5) * 0.5,
+                    vy: -0.3 - Math.random() * 0.5,
+                    emoji: emojis[Math.floor(Math.random() * emojis.length)],
+                    opacity: 0.15 + Math.random() * 0.2,
+                    phase: Math.random() * Math.PI * 2
+                });
+            }
+        }
+        initMenuBubbles();
+
+        function drawMenuScreen() {
+            S.menuTime += 0.005;
+            const t = S.menuTime;
+
+            // Animated gradient background
+            const hue1 = (t * 20) % 360;
+            const hue2 = (hue1 + 60) % 360;
+            const grad = ctx.createLinearGradient(0, 0, W, H);
+            grad.addColorStop(0, `hsl(${hue1}, 60%, 65%)`);
+            grad.addColorStop(0.5, `hsl(${(hue1 + 30) % 360}, 50%, 55%)`);
+            grad.addColorStop(1, `hsl(${hue2}, 60%, 60%)`);
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, W, H);
+
+            // Floating soft circles
+            for (let i = 0; i < 8; i++) {
+                const bx = W * 0.5 + Math.sin(t * 0.7 + i * 1.2) * W * 0.4;
+                const by = H * 0.5 + Math.cos(t * 0.5 + i * 0.9) * H * 0.35;
+                const br = 60 + Math.sin(t + i) * 20;
+                const bg = ctx.createRadialGradient(bx, by, 0, bx, by, br);
+                bg.addColorStop(0, `hsla(${(hue1 + i * 40) % 360}, 70%, 80%, 0.2)`);
+                bg.addColorStop(1, 'transparent');
+                ctx.fillStyle = bg;
+                ctx.beginPath();
+                ctx.arc(bx, by, br, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // Floating emoji bubbles
+            S.menuBubbles.forEach(b => {
+                b.x += b.vx;
+                b.y += b.vy;
+                b.phase += 0.02;
+                if (b.y < -50) { b.y = H + 50; b.x = Math.random() * W; }
+                if (b.x < -50) b.x = W + 50;
+                if (b.x > W + 50) b.x = -50;
+
+                ctx.globalAlpha = b.opacity + Math.sin(b.phase) * 0.05;
+                ctx.font = `${b.r}px sans-serif`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(b.emoji, b.x, b.y);
+                ctx.globalAlpha = 1;
+            });
+
+            // Title
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            // Title shadow
+            ctx.fillStyle = 'rgba(0,0,0,0.15)';
+            ctx.font = '900 56px Nunito, sans-serif';
+            ctx.fillText('手势派对', W / 2 + 3, H * 0.18 + 3);
+
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = '900 56px Nunito, sans-serif';
+            ctx.fillText('手势派对', W / 2, H * 0.18);
+
+            // Subtitle
+            ctx.fillStyle = 'rgba(255,255,255,0.8)';
+            ctx.font = '700 20px Nunito, sans-serif';
+            ctx.fillText('用双手来玩游戏!', W / 2, H * 0.26);
+
+            // Game cards
+            const cardW = Math.min(280, W * 0.35);
+            const cardH = Math.min(320, H * 0.45);
+            const gap = 40;
+            const totalW = cardW * 2 + gap;
+            const startX = (W - totalW) / 2;
+            const cardY = H * 0.35;
+
+            const cards = [
+                { id: 'burger', emoji: '🍔', title: '汉堡大厨', desc: '制作美味汉堡', color: '#FF6B6B', x: startX },
+                { id: 'origami', emoji: '✂️', title: '折纸达人', desc: '折出精美作品', color: '#4ECDC4', x: startX + cardW + gap }
+            ];
+
+            const zones = [];
+            cards.forEach(card => {
+                const isHover = S.hover.target === card.id;
+                const scale = isHover ? 1.03 : 1;
+                const cx = card.x + cardW / 2;
+                const cy = cardY + cardH / 2;
+
+                ctx.save();
+                ctx.translate(cx, cy);
+                ctx.scale(scale, scale);
+                ctx.translate(-cx, -cy);
+
+                // Card shadow
+                ctx.shadowColor = 'rgba(0,0,0,0.2)';
+                ctx.shadowBlur = isHover ? 30 : 15;
+                ctx.shadowOffsetY = isHover ? 8 : 4;
+
+                // Card background
+                ctx.fillStyle = 'rgba(255,255,255,0.92)';
+                drawRoundRect(card.x, cardY, cardW, cardH, 20);
+                ctx.fill();
+
+                ctx.shadowColor = 'transparent';
+                ctx.shadowBlur = 0;
+                ctx.shadowOffsetY = 0;
+
+                // Color strip at top
+                ctx.fillStyle = card.color;
+                ctx.beginPath();
+                ctx.moveTo(card.x + 20, cardY);
+                ctx.lineTo(card.x + cardW - 20, cardY);
+                ctx.quadraticCurveTo(card.x + cardW, cardY, card.x + cardW, cardY + 20);
+                ctx.lineTo(card.x + cardW, cardY + 8);
+                ctx.lineTo(card.x, cardY + 8);
+                ctx.lineTo(card.x, cardY + 20);
+                ctx.quadraticCurveTo(card.x, cardY, card.x + 20, cardY);
+                ctx.closePath();
+                ctx.fill();
+
+                // Colored top bar
+                ctx.fillStyle = card.color;
+                drawRoundRect(card.x, cardY, cardW, 70, 20);
+                ctx.fill();
+                // Cover bottom rounding of top bar
+                ctx.fillRect(card.x, cardY + 50, cardW, 20);
+
+                // Emoji
+                ctx.font = '64px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(card.emoji, cx, cardY + cardH * 0.38);
+
+                // Title
+                ctx.fillStyle = C.colors.dark;
+                ctx.font = '900 26px Nunito, sans-serif';
+                ctx.fillText(card.title, cx, cardY + cardH * 0.65);
+
+                // Description
+                ctx.fillStyle = C.colors.soft;
+                ctx.font = '400 16px Nunito, sans-serif';
+                ctx.fillText(card.desc, cx, cardY + cardH * 0.78);
+
+                // Hover progress
+                if (isHover) {
+                    drawHoverProgress(card.x, cardY, cardW, cardH);
+                }
+
+                ctx.restore();
+
+                zones.push({ id: card.id, x: card.x, y: cardY, w: cardW, h: cardH });
+            });
+
+            // Instruction at bottom
+            ctx.fillStyle = 'rgba(255,255,255,0.6)';
+            ctx.font = '400 16px Nunito, sans-serif';
+            ctx.textAlign = 'center';
+            if (S.useMouseFallback) {
+                ctx.fillText('移动鼠标选择游戏,在卡片上停留即可进入', W / 2, H * 0.90);
+                ctx.fillStyle = 'rgba(255,255,255,0.35)';
+                ctx.font = '400 13px Nunito, sans-serif';
+                ctx.fillText('🖱️ 鼠标模式: 移动=控制手部 | 点击=抓取/捏合', W / 2, H * 0.95);
+            } else {
+                ctx.fillText('将手移到卡片上方停留选择游戏', W / 2, H * 0.90);
+                ctx.fillStyle = 'rgba(255,255,255,0.35)';
+                ctx.font = '400 13px Nunito, sans-serif';
+                ctx.fillText('请确保摄像头已开启,将双手展示在镜头前', W / 2, H * 0.95);
+            }
+
+            // Check hover
+            const selected = checkHover(zones);
+            if (selected) {
+                startTransition(selected);
+            }
+
+            drawHandCursors();
+        }
+
+        // ======================== INGREDIENT DRAWING ========================
+        function drawIngredient(type, x, y, w, h) {
+            ctx.save();
+            switch (type) {
+                case 'bun_top':
+                    // Rounded dome
+                    ctx.fillStyle = '#E8A849';
+                    ctx.beginPath();
+                    ctx.moveTo(x - w / 2, y + h / 4);
+                    ctx.quadraticCurveTo(x - w / 2, y - h / 2, x, y - h / 2);
+                    ctx.quadraticCurveTo(x + w / 2, y - h / 2, x + w / 2, y + h / 4);
+                    ctx.lineTo(x - w / 2, y + h / 4);
+                    ctx.closePath();
+                    ctx.fill();
+                    // Sesame seeds
+                    ctx.fillStyle = '#F5E6CA';
+                    for (let i = 0; i < 5; i++) {
+                        const sx = x - w * 0.25 + (i * w * 0.12);
+                        const sy = y - h * 0.15 + Math.sin(i * 1.5) * h * 0.12;
+                        ctx.beginPath();
+                        ctx.ellipse(sx, sy, 4, 2.5, i * 0.7, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+                    // Bottom edge
+                    ctx.fillStyle = '#D4943D';
+                    ctx.fillRect(x - w / 2, y + h / 4 - 4, w, 4);
+                    break;
+
+                case 'bun_bottom':
+                    ctx.fillStyle = '#E8A849';
+                    ctx.beginPath();
+                    ctx.moveTo(x - w / 2, y - h / 4);
+                    ctx.lineTo(x + w / 2, y - h / 4);
+                    ctx.lineTo(x + w / 2, y + h / 6);
+                    ctx.quadraticCurveTo(x + w / 2, y + h / 3, x + w / 3, y + h / 3);
+                    ctx.lineTo(x - w / 3, y + h / 3);
+                    ctx.quadraticCurveTo(x - w / 2, y + h / 3, x - w / 2, y + h / 6);
+                    ctx.closePath();
+                    ctx.fill();
+                    ctx.fillStyle = '#D4943D';
+                    ctx.fillRect(x - w / 2, y - h / 4, w, 3);
+                    break;
+
+                case 'patty':
+                    ctx.fillStyle = '#6B3A2A';
+                    drawRoundRect(x - w / 2, y - h / 3, w, h * 0.65, 6);
+                    ctx.fill();
+                    // Grill marks
+                    ctx.strokeStyle = '#5A2D1E';
+                    ctx.lineWidth = 2;
+                    for (let i = 0; i < 3; i++) {
+                        ctx.beginPath();
+                        ctx.moveTo(x - w * 0.35 + i * w * 0.25, y - h * 0.2);
+                        ctx.lineTo(x - w * 0.25 + i * w * 0.25, y + h * 0.15);
+                        ctx.stroke();
+                    }
+                    break;
+
+                case 'lettuce':
+                    ctx.fillStyle = '#5CB85C';
+                    ctx.beginPath();
+                    ctx.moveTo(x - w / 2, y);
+                    for (let i = 0; i <= 8; i++) {
+                        const lx = x - w / 2 + (i / 8) * w;
+                        const ly = y + Math.sin(i * 1.3) * h * 0.3;
+                        ctx.lineTo(lx, ly - h * 0.2);
+                    }
+                    for (let i = 8; i >= 0; i--) {
+                        const lx = x - w / 2 + (i / 8) * w;
+                        const ly = y + Math.sin(i * 1.3 + 1) * h * 0.25;
+                        ctx.lineTo(lx, ly + h * 0.2);
+                    }
+                    ctx.closePath();
+                    ctx.fill();
+                    ctx.strokeStyle = '#4A9E4A';
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                    break;
+
+                case 'tomato':
+                    ctx.fillStyle = '#E74C3C';
+                    drawRoundRect(x - w / 2, y - h / 4, w, h * 0.5, 4);
+                    ctx.fill();
+                    ctx.fillStyle = '#C0392B';
+                    ctx.beginPath();
+                    ctx.arc(x - w * 0.15, y, 3, 0, Math.PI * 2);
+                    ctx.arc(x + w * 0.15, y, 3, 0, Math.PI * 2);
+                    ctx.fill();
+                    break;
+
+                case 'cheese':
+                    ctx.fillStyle = '#F39C12';
+                    ctx.beginPath();
+                    ctx.moveTo(x - w / 2, y - h / 4);
+                    ctx.lineTo(x + w / 2, y - h / 4);
+                    ctx.lineTo(x + w / 2 + 8, y + h / 4);
+                    ctx.lineTo(x - w / 2 - 8, y + h / 4);
+                    ctx.closePath();
+                    ctx.fill();
+                    // Cheese melting edges
+                    ctx.fillStyle = '#E67E22';
+                    ctx.beginPath();
+                    ctx.moveTo(x - w / 2 - 8, y + h / 4);
+                    ctx.quadraticCurveTo(x - w / 2 - 12, y + h / 3 + 5, x - w / 2, y + h / 3 + 5);
+                    ctx.lineTo(x - w / 2 - 8, y + h / 4);
+                    ctx.fill();
+                    ctx.beginPath();
+                    ctx.moveTo(x + w / 2 + 8, y + h / 4);
+                    ctx.quadraticCurveTo(x + w / 2 + 12, y + h / 3 + 5, x + w / 2, y + h / 3 + 5);
+                    ctx.lineTo(x + w / 2 + 8, y + h / 4);
+                    ctx.fill();
+                    break;
+            }
+            ctx.restore();
+        }
+
+        // ======================== BURGER GAME ========================
+        function initBurgerGame() {
+            S.burger = {
+                round: 0,
+                recipes: [
+                    ['bun_bottom', 'patty', 'bun_top'],
+                    ['bun_bottom', 'lettuce', 'patty', 'cheese', 'bun_top'],
+                    ['bun_bottom', 'patty', 'cheese', 'lettuce', 'tomato', 'bun_top']
+                ],
+                placed: [],
+                grabbed: null,
+                grabHand: null,
+                grabOffset: { x: 0, y: 0 },
+                score: 0,
+                timer: C.burgerTimer,
+                startTime: Date.now(),
+                shakeTime: 0,
+                completeTime: 0,
+                done: false,
+                message: '',
+                messageTime: 0
+            };
+        }
+
+        function getBurgerIngredientList() {
+            return ['bun_bottom', 'patty', 'lettuce', 'tomato', 'cheese', 'bun_top'];
+        }
+
+        function getBurgerShelfPositions() {
+            const items = getBurgerIngredientList();
+            const names = {
+                bun_bottom: '底部面包', patty: '肉饼', lettuce: '生菜',
+                tomato: '番茄', cheese: '芝士', bun_top: '顶部面包'
+            };
+            const shelfX = 30;
+            const shelfW = Math.min(160, W * 0.18);
+            const startY = H * 0.15;
+            const spacing = (H * 0.75) / items.length;
+
+            return items.map((type, i) => ({
+                type, name: names[type],
+                x: shelfX, y: startY + i * spacing,
+                w: shelfW, h: spacing - 10
+            }));
+        }
+
+        function drawBurgerGame() {
+            const b = S.burger;
+            const now = Date.now();
+
+            // Timer
+            b.timer = Math.max(0, C.burgerTimer - (now - b.startTime) / 1000);
+            if (b.timer <= 0 && !b.done) {
+                b.done = true;
+                setTimeout(() => showResult(b.score, 'burger'), 500);
+            }
+
+            // Background
+            ctx.fillStyle = '#FFF5E6';
+            ctx.fillRect(0, 0, W, H);
+
+            // Draw dimmed video
+            ctx.globalAlpha = 0.08;
+            ctx.save();
+            ctx.scale(-1, 1);
+            ctx.drawImage(video, -W, 0, W, H);
+            ctx.restore();
+            ctx.globalAlpha = 1;
+
+            // Shelf background
+            const shelfW = Math.min(180, W * 0.2);
+            ctx.fillStyle = 'rgba(139,90,43,0.12)';
+            drawRoundRect(15, H * 0.08, shelfW, H * 0.87, 16);
+            ctx.fill();
+
+            ctx.fillStyle = '#8B5A2B';
+            ctx.font = '700 16px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText('食材架', 15 + shelfW / 2, H * 0.05 + 28);
+
+            // Ingredient shelf
+            const shelf = getBurgerShelfPositions();
+            const zones = [];
+
+            shelf.forEach(item => {
+                const isHover = S.hover.target === ('shelf_' + item.type);
+                ctx.fillStyle = isHover ? 'rgba(255,255,255,0.95)' : 'rgba(255,255,255,0.7)';
+                ctx.shadowColor = isHover ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.05)';
+                ctx.shadowBlur = isHover ? 12 : 4;
+                drawRoundRect(item.x, item.y, item.w, item.h, 10);
+                ctx.fill();
+                ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0;
+
+                // Draw ingredient preview
+                drawIngredient(item.type, item.x + item.w / 2, item.y + item.h * 0.45, item.w * 0.6, item.h * 0.5);
+
+                // Label
+                ctx.fillStyle = '#666';
+                ctx.font = '400 11px Nunito';
+                ctx.textAlign = 'center';
+                ctx.fillText(item.name, item.x + item.w / 2, item.y + item.h - 6);
+
+                zones.push({ id: 'shelf_' + item.type, x: item.x, y: item.y, w: item.w, h: item.h });
+            });
+
+            // Assembly plate area
+            const plateX = W * 0.55;
+            const plateY = H * 0.75;
+            const plateW = Math.min(300, W * 0.3);
+
+            // Plate
+            ctx.fillStyle = '#E8E8E8';
+            ctx.beginPath();
+            ctx.ellipse(plateX, plateY + 20, plateW / 2, 25, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#F5F5F5';
+            ctx.beginPath();
+            ctx.ellipse(plateX, plateY + 15, plateW / 2 - 10, 18, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Stacked ingredients on plate
+            const recipe = b.recipes[b.round];
+            const stackH = 22;
+            b.placed.forEach((type, i) => {
+                const sy = plateY - 10 - (i + 1) * stackH;
+                // Bounce animation for last placed
+                let bounceY = 0;
+                if (i === b.placed.length - 1 && b.completeTime > 0) {
+                    const elapsed = (now - b.completeTime) / 1000;
+                    if (elapsed < 0.5) {
+                        bounceY = -Math.sin(elapsed * Math.PI / 0.5) * 15;
+                    }
+                }
+                drawIngredient(type, plateX, sy + bounceY, plateW * 0.7, stackH);
+            });
+
+            // Recipe display
+            const recipeY = 20;
+            ctx.fillStyle = 'rgba(255,255,255,0.9)';
+            const recipeW = Math.min(500, W * 0.5);
+            const recipeX = (W - recipeW) / 2 + shelfW / 2;
+            drawRoundRect(recipeX, recipeY, recipeW, 80, 14);
+            ctx.fill();
+
+            ctx.fillStyle = C.colors.dark;
+            ctx.font = '700 14px Nunito';
+            ctx.textAlign = 'left';
+            ctx.fillText(`第 ${b.round + 1} 关 - 食谱:`, recipeX + 15, recipeY + 22);
+
+            // Draw recipe items
+            const itemW = Math.min(50, (recipeW - 30) / recipe.length);
+            recipe.forEach((type, i) => {
+                const ix = recipeX + 15 + i * (itemW + 5);
+                const iy = recipeY + 52;
+                const done = i < b.placed.length;
+                const current = i === b.placed.length;
+
+                if (done) {
+                    ctx.fillStyle = 'rgba(92,184,92,0.2)';
+                    drawRoundRect(ix - 2, iy - 16, itemW + 4, 32, 6);
+                    ctx.fill();
+                }
+                if (current) {
+                    ctx.strokeStyle = C.colors.yellow;
+                    ctx.lineWidth = 2;
+                    ctx.setLineDash([4, 4]);
+                    drawRoundRect(ix - 2, iy - 16, itemW + 4, 32, 6);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                }
+
+                ctx.globalAlpha = done ? 0.5 : 1;
+                drawIngredient(type, ix + itemW / 2, iy, itemW * 0.7, 24);
+                ctx.globalAlpha = 1;
+            });
+
+            // Score & Timer
+            ctx.fillStyle = 'rgba(255,255,255,0.9)';
+            drawRoundRect(W - 160, 20, 140, 80, 14);
+            ctx.fill();
+
+            ctx.fillStyle = C.colors.dark;
+            ctx.font = '700 14px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText('得分', W - 90, 42);
+            ctx.fillStyle = C.colors.coral;
+            ctx.font = '900 24px Nunito';
+            ctx.fillText(b.score, W - 90, 68);
+
+            // Timer
+            const timerColor = b.timer < 15 ? '#E74C3C' : b.timer < 30 ? '#F39C12' : '#27AE60';
+            ctx.fillStyle = 'rgba(255,255,255,0.9)';
+            drawRoundRect(W - 160, 110, 140, 45, 12);
+            ctx.fill();
+            ctx.fillStyle = timerColor;
+            ctx.font = '900 22px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText(`⏱ ${Math.ceil(b.timer)}s`, W - 90, 140);
+
+            // Back button
+            ctx.fillStyle = 'rgba(255,255,255,0.8)';
+            drawRoundRect(W - 160, H - 60, 140, 40, 10);
+            ctx.fill();
+            ctx.fillStyle = '#999';
+            ctx.font = '700 14px Nunito';
+            ctx.fillText('🏠 返回菜单', W - 90, H - 36);
+            zones.push({ id: 'back', x: W - 160, y: H - 60, w: 140, h: 40 });
+
+            // Message
+            if (b.message && now - b.messageTime < 1500) {
+                const alpha = 1 - (now - b.messageTime) / 1500;
+                ctx.globalAlpha = alpha;
+                ctx.fillStyle = b.message.includes('✓') ? '#27AE60' : '#E74C3C';
+                ctx.font = '900 32px Nunito';
+                ctx.textAlign = 'center';
+                ctx.fillText(b.message, plateX, plateY - b.placed.length * stackH - 60);
+                ctx.globalAlpha = 1;
+            }
+
+            // Instruction hint
+            ctx.fillStyle = 'rgba(0,0,0,0.3)';
+            ctx.font = '400 13px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText(S.useMouseFallback
+                ? '点击食材拖动到盘子上,松开放置'
+                : '捏合手指抓取食材 → 拖到盘子上松开放置', W * 0.55, H - 15);
+
+            // Handle grab/drop interaction
+            handleBurgerInteraction(shelf, plateX, plateY, plateW, zones);
+
+            // Draw grabbed ingredient following hand
+            if (b.grabbed) {
+                const hand = b.grabHand;
+                if (hand) {
+                    const pos = hand.midPinch;
+                    ctx.globalAlpha = 0.85;
+                    drawIngredient(b.grabbed, pos.x, pos.y, 100, 30);
+                    ctx.globalAlpha = 1;
+                }
+            }
+
+            // Hover progress on zones
+            if (S.hover.target === 'back') {
+                drawHoverProgress(W - 160, H - 60, 140, 40);
+            }
+
+            const selected = checkHover([{ id: 'back', x: W - 160, y: H - 60, w: 140, h: 40 }]);
+            if (selected === 'back') startTransition('menu');
+
+            drawHandCursors();
+        }
+
+        function handleBurgerInteraction(shelf, plateX, plateY, plateW, zones) {
+            const b = S.burger;
+            if (b.done) return;
+
+            // Check all hands for pinch interactions
+            for (const hand of S.hands) {
+                if (!b.grabbed && hand.isPinching) {
+                    // Try to grab from shelf
+                    const pos = hand.midPinch;
+                    for (const item of shelf) {
+                        if (pos.x > item.x && pos.x < item.x + item.w &&
+                            pos.y > item.y && pos.y < item.y + item.h) {
+                            b.grabbed = item.type;
+                            b.grabHand = hand;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Check if grab hand released
+            if (b.grabbed && b.grabHand) {
+                // Find the same hand in current frame
+                const sameHand = S.hands.find(h => h.isLeft === b.grabHand.isLeft);
+                if (!sameHand || !sameHand.isPinching) {
+                    // Released! Check if over plate
+                    const dropPos = b.grabHand.midPinch || b.grabHand.palm;
+                    const distToPlate = Math.abs(dropPos.x - plateX);
+                    if (distToPlate < plateW / 2 && dropPos.y > plateY - 200 && dropPos.y < plateY + 50) {
+                        // Dropped on plate
+                        const recipe = b.recipes[b.round];
+                        const expectedIdx = b.placed.length;
+                        if (expectedIdx < recipe.length && b.grabbed === recipe[expectedIdx]) {
+                            // Correct!
+                            b.placed.push(b.grabbed);
+                            b.score += 100;
+                            b.completeTime = Date.now();
+                            b.message = '✓ 正确!';
+                            b.messageTime = Date.now();
+
+                            // Check if round complete
+                            if (b.placed.length === recipe.length) {
+                                b.score += 200; // Bonus
+                                b.message = '🎉 完成!';
+                                b.messageTime = Date.now();
+                                setTimeout(() => {
+                                    if (b.round < b.recipes.length - 1) {
+                                        b.round++;
+                                        b.placed = [];
+                                    } else {
+                                        b.done = true;
+                                        setTimeout(() => showResult(b.score, 'burger'), 1000);
+                                    }
+                                }, 1200);
+                            }
+                        } else {
+                            // Wrong ingredient
+                            b.message = '✗ 顺序不对!';
+                            b.messageTime = Date.now();
+                            b.shakeTime = Date.now();
+                        }
+                    }
+                    b.grabbed = null;
+                    b.grabHand = null;
+                } else {
+                    b.grabHand = sameHand; // Update reference
+                }
+            }
+        }
+
+        // ======================== ORIGAMI GAME ========================
+        const ORIGAMI_SHAPES = [
+            {
+                name: '纸飞机',
+                emoji: '✈️',
+                steps: [
+                    { instruction: '将纸对折', foldZone: { rx: 0.3, ry: 0.0, rw: 0.4, rh: 0.3 } },
+                    { instruction: '折左上角到中线', foldZone: { rx: 0.1, ry: 0.15, rw: 0.3, rh: 0.3 } },
+                    { instruction: '折右上角到中线', foldZone: { rx: 0.6, ry: 0.15, rw: 0.3, rh: 0.3 } },
+                    { instruction: '沿中线对折', foldZone: { rx: 0.3, ry: 0.3, rw: 0.4, rh: 0.4 } },
+                    { instruction: '展开机翼', foldZone: { rx: 0.2, ry: 0.2, rw: 0.6, rh: 0.3 } }
+                ]
+            },
+            {
+                name: '纸船',
+                emoji: '⛵',
+                steps: [
+                    { instruction: '将纸对折', foldZone: { rx: 0.3, ry: 0.0, rw: 0.4, rh: 0.3 } },
+                    { instruction: '折两个顶角', foldZone: { rx: 0.15, ry: 0.1, rw: 0.7, rh: 0.3 } },
+                    { instruction: '向上翻折底边', foldZone: { rx: 0.2, ry: 0.6, rw: 0.6, rh: 0.3 } },
+                    { instruction: '撑开成船形', foldZone: { rx: 0.25, ry: 0.3, rw: 0.5, rh: 0.4 } }
+                ]
+            }
+        ];
+
+        function initOrigamiGame() {
+            S.origami = {
+                shape: 0, step: 0,
+                totalSteps: ORIGAMI_SHAPES.map(s => s.steps.length),
+                score: 0, timer: C.origamiTimer,
+                startTime: Date.now(),
+                foldProgress: 0, folding: false, foldAnim: 0,
+                done: false, message: '', messageTime: 0,
+                completedShapes: 0
+            };
+        }
+
+        function drawOrigamiPaper(cx, cy, size, shape, step) {
+            ctx.save();
+            ctx.translate(cx, cy);
+
+            const s = size;
+            ctx.shadowColor = 'rgba(0,0,0,0.15)';
+            ctx.shadowBlur = 20;
+            ctx.shadowOffsetY = 8;
+
+            if (shape === 0) { // Airplane
+                switch (step) {
+                    case 0: // Flat square
+                        ctx.fillStyle = '#FAFAFA';
+                        ctx.strokeStyle = '#DDD';
+                        ctx.lineWidth = 2;
+                        ctx.fillRect(-s / 2, -s / 2, s, s);
+                        ctx.strokeRect(-s / 2, -s / 2, s, s);
+                        // Fold guide line
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#FF6B6B';
+                        ctx.lineWidth = 2;
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 2, 0);
+                        ctx.lineTo(s / 2, 0);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 1: // Folded in half (rectangle)
+                        ctx.fillStyle = '#FAFAFA';
+                        ctx.strokeStyle = '#DDD';
+                        ctx.lineWidth = 2;
+                        ctx.fillRect(-s / 2, -s / 4, s, s / 2);
+                        ctx.strokeRect(-s / 2, -s / 4, s, s / 2);
+                        // Fold guide
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#FF6B6B';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 2, -s / 4);
+                        ctx.lineTo(0, s / 4);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 2: // Left corner folded
+                        ctx.fillStyle = '#FAFAFA';
+                        ctx.strokeStyle = '#DDD';
+                        ctx.lineWidth = 2;
+                        ctx.beginPath();
+                        ctx.moveTo(0, -s / 3);
+                        ctx.lineTo(s / 2, -s / 4);
+                        ctx.lineTo(s / 2, s / 4);
+                        ctx.lineTo(-s / 2, s / 4);
+                        ctx.lineTo(-s / 2, -s / 4);
+                        ctx.closePath();
+                        ctx.fill(); ctx.stroke();
+                        // Left triangle overlay
+                        ctx.fillStyle = '#F0F0F0';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 2, -s / 4);
+                        ctx.lineTo(0, -s / 3);
+                        ctx.lineTo(0, s / 8);
+                        ctx.closePath();
+                        ctx.fill();
+                        // Guide
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#FF6B6B';
+                        ctx.beginPath();
+                        ctx.moveTo(s / 2, -s / 4);
+                        ctx.lineTo(0, s / 4);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 3: // Both corners folded - pointed shape
+                        ctx.fillStyle = '#FAFAFA';
+                        ctx.beginPath();
+                        ctx.moveTo(0, -s / 3);
+                        ctx.lineTo(s / 2, s / 4);
+                        ctx.lineTo(-s / 2, s / 4);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.strokeStyle = '#DDD';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+                        // Center fold guide
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#FF6B6B';
+                        ctx.beginPath();
+                        ctx.moveTo(0, -s / 3);
+                        ctx.lineTo(0, s / 4);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 4: // Folded in half - side view
+                        ctx.fillStyle = '#FAFAFA';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 3, -s / 6);
+                        ctx.lineTo(s / 3, 0);
+                        ctx.lineTo(-s / 3, s / 4);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.strokeStyle = '#DDD';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+                        // Wing guide
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#FF6B6B';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 3, 0);
+                        ctx.lineTo(s / 3, 0);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    default: // Complete airplane
+                        ctx.fillStyle = '#FAFAFA';
+                        // Body
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 3, 0);
+                        ctx.lineTo(s / 3, 0);
+                        ctx.lineTo(-s / 4, s / 10);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.strokeStyle = '#DDD';
+                        ctx.stroke();
+                        // Top wing
+                        ctx.fillStyle = '#F0F0F0';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 3, 0);
+                        ctx.lineTo(s / 3, 0);
+                        ctx.lineTo(-s / 4, -s / 5);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.stroke();
+                        break;
+                }
+            } else { // Boat
+                switch (step) {
+                    case 0: // Flat rectangle
+                        ctx.fillStyle = '#E8F4FD';
+                        ctx.strokeStyle = '#B3D9F2';
+                        ctx.lineWidth = 2;
+                        ctx.fillRect(-s / 2, -s / 3, s, s * 0.66);
+                        ctx.strokeRect(-s / 2, -s / 3, s, s * 0.66);
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#4ECDC4';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 2, 0);
+                        ctx.lineTo(s / 2, 0);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 1: // Folded in half
+                        ctx.fillStyle = '#E8F4FD';
+                        ctx.strokeStyle = '#B3D9F2';
+                        ctx.lineWidth = 2;
+                        ctx.fillRect(-s / 2, -s / 6, s, s / 3);
+                        ctx.strokeRect(-s / 2, -s / 6, s, s / 3);
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#4ECDC4';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 2, -s / 6);
+                        ctx.lineTo(0, s / 6);
+                        ctx.lineTo(s / 2, -s / 6);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 2: // Corners folded - house shape
+                        ctx.fillStyle = '#E8F4FD';
+                        ctx.beginPath();
+                        ctx.moveTo(0, -s / 4);
+                        ctx.lineTo(s / 2, s / 10);
+                        ctx.lineTo(s / 2, s / 4);
+                        ctx.lineTo(-s / 2, s / 4);
+                        ctx.lineTo(-s / 2, s / 10);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.strokeStyle = '#B3D9F2';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+                        ctx.setLineDash([8, 6]);
+                        ctx.strokeStyle = '#4ECDC4';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 2, s / 4);
+                        ctx.lineTo(s / 2, s / 4);
+                        ctx.stroke();
+                        ctx.setLineDash([]);
+                        break;
+                    case 3: // Bottom folded up
+                        ctx.fillStyle = '#E8F4FD';
+                        ctx.beginPath();
+                        ctx.moveTo(0, -s / 4);
+                        ctx.lineTo(s / 2, s / 10);
+                        ctx.lineTo(s / 3, s / 6);
+                        ctx.lineTo(-s / 3, s / 6);
+                        ctx.lineTo(-s / 2, s / 10);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.strokeStyle = '#B3D9F2';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+                        break;
+                    default: // Complete boat
+                        ctx.fillStyle = '#E8F4FD';
+                        ctx.beginPath();
+                        ctx.moveTo(-s / 3, 0);
+                        ctx.lineTo(-s / 2, s / 6);
+                        ctx.lineTo(s / 2, s / 6);
+                        ctx.lineTo(s / 3, 0);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.strokeStyle = '#B3D9F2';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
+                        // Sail
+                        ctx.fillStyle = '#F0F7FF';
+                        ctx.beginPath();
+                        ctx.moveTo(0, 0);
+                        ctx.lineTo(s / 6, -s / 4);
+                        ctx.lineTo(0, -s / 5);
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.stroke();
+                        break;
+                }
+            }
+            ctx.restore();
+        }
+
+        function drawOrigamiGame() {
+            const o = S.origami;
+            const now = Date.now();
+            const shape = ORIGAMI_SHAPES[o.shape];
+            const stepData = shape.steps[o.step];
+
+            // Timer
+            o.timer = Math.max(0, C.origamiTimer - (now - o.startTime) / 1000);
+            if (o.timer <= 0 && !o.done) {
+                o.done = true;
+                setTimeout(() => showResult(o.score, 'origami'), 500);
+            }
+
+            // Background
+            const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+            bgGrad.addColorStop(0, '#E8F8F5');
+            bgGrad.addColorStop(1, '#D5F5E3');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, W, H);
+
+            // Subtle video
+            ctx.globalAlpha = 0.06;
+            ctx.save();
+            ctx.scale(-1, 1);
+            ctx.drawImage(video, -W, 0, W, H);
+            ctx.restore();
+            ctx.globalAlpha = 1;
+
+            // Paper area
+            const paperCX = W * 0.5;
+            const paperCY = H * 0.48;
+            const paperSize = Math.min(W * 0.35, H * 0.45);
+
+            // Draw paper at current stage
+            drawOrigamiPaper(paperCX, paperCY, paperSize, o.shape, o.step);
+
+            // Draw fold zone highlight (if not folding)
+            if (stepData && !o.folding) {
+                const fz = stepData.foldZone;
+                const zx = paperCX - paperSize / 2 + fz.rx * paperSize;
+                const zy = paperCY - paperSize / 2 + fz.ry * paperSize;
+                const zw = fz.rw * paperSize;
+                const zh = fz.rh * paperSize;
+
+                const pulse = 0.5 + 0.3 * Math.sin(now / 300);
+                ctx.fillStyle = `rgba(78,205,196,${pulse * 0.25})`;
+                drawRoundRect(zx, zy, zw, zh, 10);
+                ctx.fill();
+
+                ctx.strokeStyle = `rgba(78,205,196,${pulse})`;
+                ctx.lineWidth = 3;
+                ctx.setLineDash([8, 4]);
+                drawRoundRect(zx, zy, zw, zh, 10);
+                ctx.stroke();
+                ctx.setLineDash([]);
+
+                // Arrow icon in zone
+                ctx.font = '28px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.globalAlpha = pulse;
+                ctx.fillText('👆', zx + zw / 2, zy + zh / 2);
+                ctx.globalAlpha = 1;
+
+                // Check hand hover on fold zone
+                let handInZone = false;
+                for (const hand of S.hands) {
+                    const pos = hand.palm;
+                    if (pos.x > zx && pos.x < zx + zw && pos.y > zy && pos.y < zy + zh) {
+                        handInZone = true;
+                        break;
+                    }
+                }
+
+                if (handInZone) {
+                    o.foldProgress += S.deltaTime / 1500; // 1.5 seconds to fill
+                    if (o.foldProgress >= 1) {
+                        // Fold complete!
+                        o.folding = true;
+                        o.foldAnim = now;
+                        o.foldProgress = 0;
+                        o.score += 150;
+                        o.message = '✓ 折叠成功!';
+                        o.messageTime = now;
+                    }
+
+                    // Draw fold progress arc
+                    const progress = clamp(o.foldProgress, 0, 1);
+                    ctx.strokeStyle = C.colors.teal;
+                    ctx.lineWidth = 6;
+                    ctx.lineCap = 'round';
+                    ctx.beginPath();
+                    ctx.arc(zx + zw / 2, zy + zh / 2, 35, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+                    ctx.stroke();
+                } else {
+                    o.foldProgress = Math.max(0, o.foldProgress - 0.02);
+                }
+            }
+
+            // Fold animation
+            if (o.folding) {
+                const elapsed = (now - o.foldAnim) / 1000;
+                if (elapsed > 0.8) {
+                    o.folding = false;
+                    o.step++;
+
+                    if (o.step >= shape.steps.length) {
+                        o.completedShapes++;
+                        o.score += 300; // Shape completion bonus
+                        if (o.shape < ORIGAMI_SHAPES.length - 1) {
+                            o.shape++;
+                            o.step = 0;
+                            o.message = '🎉 完成! 下一个作品!';
+                            o.messageTime = now;
+                        } else {
+                            o.done = true;
+                            setTimeout(() => showResult(o.score, 'origami'), 1000);
+                        }
+                    }
+                }
+            }
+
+            // Instruction panel at top
+            ctx.fillStyle = 'rgba(255,255,255,0.92)';
+            const instW = Math.min(400, W * 0.6);
+            drawRoundRect((W - instW) / 2, 15, instW, 75, 14);
+            ctx.fill();
+
+            ctx.fillStyle = C.colors.dark;
+            ctx.font = '900 20px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText(`${shape.emoji} ${shape.name}`, W / 2, 42);
+
+            if (stepData) {
+                ctx.fillStyle = C.colors.soft;
+                ctx.font = '700 16px Nunito';
+                ctx.fillText(`第${o.step + 1}步: ${stepData.instruction}`, W / 2, 70);
+            } else {
+                ctx.fillStyle = '#27AE60';
+                ctx.font = '700 16px Nunito';
+                ctx.fillText('完成!', W / 2, 70);
+            }
+
+            // Progress dots
+            const totalSteps = shape.steps.length;
+            const dotSpacing = 24;
+            const dotsStartX = W / 2 - (totalSteps - 1) * dotSpacing / 2;
+            for (let i = 0; i < totalSteps; i++) {
+                const dx = dotsStartX + i * dotSpacing;
+                const dy = H * 0.88;
+                ctx.beginPath();
+                ctx.arc(dx, dy, 8, 0, Math.PI * 2);
+                if (i < o.step) {
+                    ctx.fillStyle = C.colors.teal;
+                } else if (i === o.step) {
+                    ctx.fillStyle = C.colors.yellow;
+                } else {
+                    ctx.fillStyle = 'rgba(0,0,0,0.1)';
+                }
+                ctx.fill();
+            }
+
+            // Shape progress (if multiple shapes)
+            ctx.fillStyle = 'rgba(255,255,255,0.8)';
+            ctx.font = '400 14px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText(`作品 ${o.shape + 1} / ${ORIGAMI_SHAPES.length}`, W / 2, H * 0.93);
+
+            // Instruction hint
+            ctx.fillStyle = 'rgba(0,0,0,0.25)';
+            ctx.font = '400 13px Nunito';
+            ctx.fillText('将手移到闪烁区域上方停留完成折叠', W / 2, H * 0.97);
+
+            // Score & Timer
+            ctx.fillStyle = 'rgba(255,255,255,0.9)';
+            drawRoundRect(W - 160, 20, 140, 80, 14);
+            ctx.fill();
+            ctx.fillStyle = C.colors.dark;
+            ctx.font = '700 14px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText('得分', W - 90, 42);
+            ctx.fillStyle = C.colors.teal;
+            ctx.font = '900 24px Nunito';
+            ctx.fillText(o.score, W - 90, 68);
+
+            const timerColor = o.timer < 20 ? '#E74C3C' : o.timer < 40 ? '#F39C12' : '#27AE60';
+            ctx.fillStyle = 'rgba(255,255,255,0.9)';
+            drawRoundRect(W - 160, 110, 140, 45, 12);
+            ctx.fill();
+            ctx.fillStyle = timerColor;
+            ctx.font = '900 22px Nunito';
+            ctx.fillText(`⏱ ${Math.ceil(o.timer)}s`, W - 90, 140);
+
+            // Back button
+            ctx.fillStyle = 'rgba(255,255,255,0.8)';
+            drawRoundRect(20, 20, 120, 40, 10);
+            ctx.fill();
+            ctx.fillStyle = '#999';
+            ctx.font = '700 14px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText('🏠 返回', 80, 44);
+
+            if (S.hover.target === 'back_ori') {
+                drawHoverProgress(20, 20, 120, 40);
+            }
+            const selected = checkHover([{ id: 'back_ori', x: 20, y: 20, w: 120, h: 40 }]);
+            if (selected === 'back_ori') startTransition('menu');
+
+            // Message
+            if (o.message && now - o.messageTime < 1500) {
+                const alpha = 1 - (now - o.messageTime) / 1500;
+                ctx.globalAlpha = alpha;
+                ctx.fillStyle = o.message.includes('✓') || o.message.includes('🎉') ? '#27AE60' : '#E74C3C';
+                ctx.font = '900 28px Nunito';
+                ctx.textAlign = 'center';
+                ctx.fillText(o.message, W / 2, H * 0.35);
+                ctx.globalAlpha = 1;
+            }
+
+            drawHandCursors();
+        }
+
+        // ======================== RESULT SCREEN ========================
+        function showResult(score, game) {
+            S.result.score = score;
+            S.result.game = game;
+            S.result.displayScore = 0;
+            S.result.startTime = Date.now();
+            S.result.stars = score >= 1500 ? 3 : score >= 800 ? 2 : 1;
+
+            // Create confetti
+            S.result.confetti = [];
+            for (let i = 0; i < 60; i++) {
+                S.result.confetti.push({
+                    x: W / 2, y: H * 0.3,
+                    vx: (Math.random() - 0.5) * 12,
+                    vy: -Math.random() * 8 - 3,
+                    size: 5 + Math.random() * 8,
+                    color: [C.colors.coral, C.colors.teal, C.colors.yellow, C.colors.plum, C.colors.mint][Math.floor(Math.random() * 5)],
+                    rotation: Math.random() * 360,
+                    rotSpeed: (Math.random() - 0.5) * 10
+                });
+            }
+            startTransition('result');
+        }
+
+        function drawResultScreen() {
+            const r = S.result;
+            const now = Date.now();
+            const elapsed = (now - (r.startTime || now)) / 1000;
+
+            // Background
+            const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+            bgGrad.addColorStop(0, '#667eea');
+            bgGrad.addColorStop(1, '#764ba2');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, W, H);
+
+            // Confetti
+            r.confetti.forEach(c => {
+                c.x += c.vx;
+                c.vy += 0.15;
+                c.y += c.vy;
+                c.rotation += c.rotSpeed;
+
+                if (c.y < H + 50) {
+                    ctx.save();
+                    ctx.translate(c.x, c.y);
+                    ctx.rotate(c.rotation * Math.PI / 180);
+                    ctx.fillStyle = c.color;
+                    ctx.fillRect(-c.size / 2, -c.size / 4, c.size, c.size / 2);
+                    ctx.restore();
+                }
+            });
+
+            // Score counting animation
+            const countDuration = 1.5;
+            if (elapsed < countDuration) {
+                r.displayScore = Math.floor(easeOut(elapsed / countDuration) * r.score);
+            } else {
+                r.displayScore = r.score;
+            }
+
+            // Panel
+            const panelW = Math.min(420, W * 0.7);
+            const panelH = Math.min(380, H * 0.55);
+            ctx.fillStyle = 'rgba(255,255,255,0.95)';
+            drawRoundRect((W - panelW) / 2, H * 0.2, panelW, panelH, 24);
+            ctx.fill();
+
+            // Game name
+            const gameEmoji = r.game === 'burger' ? '🍔' : '✂️';
+            const gameName = r.game === 'burger' ? '汉堡大厨' : '折纸达人';
+            ctx.fillStyle = C.colors.dark;
+            ctx.font = '900 28px Nunito';
+            ctx.textAlign = 'center';
+            ctx.fillText(`${gameEmoji} ${gameName}`, W / 2, H * 0.28);
+
+            // Score
+            ctx.fillStyle = 'rgba(0,0,0,0.05)';
+            ctx.font = '700 14px Nunito';
+            ctx.fillText('最终得分', W / 2, H * 0.35);
+
+            ctx.fillStyle = C.colors.coral;
+            ctx.font = '900 56px Nunito';
+            ctx.fillText(r.displayScore, W / 2, H * 0.44);
+
+            // Stars
+            const starY = H * 0.52;
+            for (let i = 0; i < 3; i++) {
+                const sx = W / 2 + (i - 1) * 50;
+                const filled = i < r.stars;
+                ctx.font = '36px sans-serif';
+                ctx.globalAlpha = filled ? 1 : 0.2;
+                ctx.fillText('⭐', sx, starY);
+            }
+            ctx.globalAlpha = 1;
+
+            // Buttons
+            const btnW = 160;
+            const btnH = 50;
+            const btnGap = 20;
+            const btnY = H * 0.2 + panelH - btnH - 30;
+
+            // Play again button
+            const btn1X = W / 2 - btnW - btnGap / 2;
+            ctx.fillStyle = C.colors.teal;
+            drawRoundRect(btn1X, btnY, btnW, btnH, 12);
+            ctx.fill();
+            ctx.fillStyle = '#fff';
+            ctx.font = '700 16px Nunito';
+            ctx.fillText('🔄 再来一次', btn1X + btnW / 2, btnY + btnH / 2 + 1);
+
+            // Menu button
+            const btn2X = W / 2 + btnGap / 2;
+            ctx.fillStyle = C.colors.coral;
+            drawRoundRect(btn2X, btnY, btnW, btnH, 12);
+            ctx.fill();
+            ctx.fillStyle = '#fff';
+            ctx.fillText('🏠 返回菜单', btn2X + btnW / 2, btnY + btnH / 2 + 1);
+
+            // Hover progress on buttons
+            if (S.hover.target === 'replay') drawHoverProgress(btn1X, btnY, btnW, btnH);
+            if (S.hover.target === 'menu_back') drawHoverProgress(btn2X, btnY, btnW, btnH);
+
+            const zones = [
+                { id: 'replay', x: btn1X, y: btnY, w: btnW, h: btnH },
+                { id: 'menu_back', x: btn2X, y: btnY, w: btnW, h: btnH }
+            ];
+            const selected = checkHover(zones);
+            if (selected === 'replay') startTransition(r.game);
+            if (selected === 'menu_back') startTransition('menu');
+
+            drawHandCursors();
+        }
+
+        // ======================== MAIN RENDER LOOP ========================
+        let lastFrame = 0;
+
+        function render(timestamp) {
+            requestAnimationFrame(render);
+
+            // Delta time
+            const now = performance.now();
+            S.deltaTime = Math.min(now - S.lastFrameTime, 50); // cap at 50ms
+            S.lastFrameTime = now;
+
+            ctx.clearRect(0, 0, W, H);
+
+            switch (S.screen) {
+                case 'menu': drawMenuScreen(); break;
+                case 'burger': drawBurgerGame(); break;
+                case 'origami': drawOrigamiGame(); break;
+                case 'result': drawResultScreen(); break;
+            }
+
+            // Always draw debug & settings on top
+            drawHandDebug();
+            drawSettingsButton();
+
+            updateTransition();
+        }
+
+        // ======================== INIT ========================
+        function init() {
+            resize();
+            initMediaPipe();
+            requestAnimationFrame(render);
+        }
+
+        init();
+    </script>
+</body>
+
+</html>
